@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.superpowers/
+__pycache__/
+.pytest_cache/
+.venv/
+
+# Mavero local additions
+.venv/
+bags/
+*.mcap
+recordings/mavero-test/
+__pycache__/
