@@ -1,6 +1,7 @@
 import asyncio
 import json
 import math
+import struct
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,7 +13,17 @@ BAG_PATH = "bags/campus_mavero_full/campus_mavero_0.mcap"
 WS_PORT = 8090
 MJPEG_PORT = 8080
 
-# Shared state updated by background MCAP reader thread
+# Pre-mapped campus buildings in local map coordinates (meters relative to GPS origin).
+# Rendered in COLOR ("building") while live LiDAR detections render in B&W ("building_live").
+PREMAPPED_BUILDINGS = [
+    {"id": 9001, "x": 18.0, "y": 14.0, "yaw": 0.0, "length": 16.0, "width": 9.0, "height": 7.5},
+    {"id": 9002, "x": 18.0, "y": -14.0, "yaw": 0.0, "length": 16.0, "width": 9.0, "height": 7.5},
+    {"id": 9003, "x": 45.0, "y": 14.0, "yaw": 0.0, "length": 18.0, "width": 9.0, "height": 8.0},
+    {"id": 9004, "x": 45.0, "y": -14.0, "yaw": 0.0, "length": 18.0, "width": 9.0, "height": 8.0},
+    {"id": 9005, "x": -15.0, "y": 16.0, "yaw": 0.3, "length": 20.0, "width": 10.0, "height": 8.5},
+    {"id": 9006, "x": -35.0, "y": -16.0, "yaw": -0.2, "length": 22.0, "width": 10.0, "height": 8.5},
+]
+
 state_lock = threading.Lock()
 latest_jpeg = None
 latest_state = {
@@ -23,24 +34,9 @@ latest_state = {
     "pose_x": 0.0,
     "pose_y": 0.0,
     "pose_yaw": 0.0,
+    "live_buildings": [],
 }
 clients = set()
-
-
-def quat_to_yaw(q):
-    siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
-    cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
-    return math.atan2(siny_cosp, cosy_cosp)
-
-
-def invert_2d_tf(tx, ty, yaw):
-    """Invert transform (/base_link -> /local_map) to get base_link pose in local_map."""
-    cos_y = math.cos(yaw)
-    sin_y = math.sin(yaw)
-    x_map = -(cos_y * tx + sin_y * ty)
-    y_map = -(-sin_y * tx + cos_y * ty)
-    yaw_map = math.atan2(-sin_y, cos_y)
-    return x_map, y_map, yaw_map
 
 
 class MJPEGHandler(BaseHTTPRequestHandler):
@@ -59,7 +55,7 @@ class MJPEGHandler(BaseHTTPRequestHandler):
                     self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n\r\n")
                     self.wfile.write(latest_jpeg)
                     self.wfile.write(b"\r\n")
-                time.sleep(0.05)  # ~20 FPS
+                time.sleep(0.05)
         except (BrokenPipeError, ConnectionResetError):
             pass
 
@@ -74,7 +70,6 @@ def start_mjpeg_server():
 
 
 def gps_distance_m(lat1, lon1, lat2, lon2):
-    """Haversine distance in meters between two WGS84 coordinates."""
     r = 6371000.0
     p1, p2 = math.radians(lat1), math.radians(lat2)
     dp = math.radians(lat2 - lat1)
@@ -82,10 +77,194 @@ def gps_distance_m(lat1, lon1, lat2, lon2):
     a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
     return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
 
+
+def extract_raw_clusters(pc_msg):
+    """Extract raw building-scale wall clusters from sensor_msgs/PointCloud2."""
+    point_step = int(pc_msg.point_step)
+    data = bytes(pc_msg.data)
+    if point_step < 12 or not data:
+        return []
+
+    offsets = {f.name: int(f.offset) for f in pc_msg.fields}
+    ox, oy, oz = offsets.get("x", 0), offsets.get("y", 4), offsets.get("z", 8)
+
+    stride = point_step * 4
+    grid = {}
+    cell_size = 2.0
+
+    for i in range(0, len(data) - point_step + 1, stride):
+        x, y, z = struct.unpack_from("<fff", data, i + ox) if (ox == 0 and oy == 4 and oz == 8) else (
+            struct.unpack_from("<f", data, i + ox)[0],
+            struct.unpack_from("<f", data, i + oy)[0],
+            struct.unpack_from("<f", data, i + oz)[0],
+        )
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            continue
+        if z < 1.0 or z > 5.5 or abs(y) < 3.5:
+            continue
+        dist2 = x * x + y * y
+        if dist2 < 12.0 or dist2 > 1225.0:
+            continue
+
+        gx = int(math.floor(x / cell_size))
+        gy = int(math.floor(y / cell_size))
+        cell = grid.get((gx, gy))
+        if cell is None:
+            grid[(gx, gy)] = [x, x, y, y, z, 1]
+        else:
+            if x < cell[0]: cell[0] = x
+            if x > cell[1]: cell[1] = x
+            if y < cell[2]: cell[2] = y
+            if y > cell[3]: cell[3] = y
+            if z > cell[4]: cell[4] = z
+            cell[5] += 1
+
+    dense_cells = {k: v for k, v in grid.items() if v[5] >= 8 and v[4] >= 2.2}
+    visited = set()
+    clusters = []
+
+    for start_key in dense_cells:
+        if start_key in visited:
+            continue
+        stack = [start_key]
+        visited.add(start_key)
+        min_x = min_y = float("inf")
+        max_x = max_y = float("-inf")
+        max_z = 2.5
+        total_pts = 0
+
+        while stack:
+            cx, cy = stack.pop()
+            c = dense_cells[(cx, cy)]
+            min_x = min(min_x, c[0])
+            max_x = max(max_x, c[1])
+            min_y = min(min_y, c[2])
+            max_y = max(max_y, c[3])
+            max_z = max(max_z, c[4])
+            total_pts += c[5]
+
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                nb = (cx + dx, cy + dy)
+                if nb in dense_cells and nb not in visited:
+                    visited.add(nb)
+                    stack.append(nb)
+
+        span_x = max(2.0, min(16.0, max_x - min_x))
+        span_y = max(2.0, min(10.0, max_y - min_y))
+        cx_mid = (min_x + max_x) * 0.5
+        cy_mid = (min_y + max_y) * 0.5
+
+        if abs(cy_mid) >= 4.2 and max(span_x, span_y) >= 3.2 and total_pts >= 20:
+            clusters.append({
+                "x": cx_mid,
+                "y": cy_mid,
+                "length": span_x,
+                "width": span_y,
+                "height": min(8.5, max(3.5, max_z + 1.0)),
+            })
+            if len(clusters) >= 12:
+                break
+
+    return clusters
+
+
+class BuildingTracker:
+    """Maintains persistent IDs and exponential smoothing so live buildings never pop or jitter."""
+    def __init__(self):
+        self.tracks = {}  # id -> dict with x, y, length, width, height, misses
+        self.next_id = 1001
+
+    def update(self, detections):
+        used_tracks = set()
+        updated = {}
+
+        # Match each detection to closest existing track within 4.5m
+        for det in detections:
+            best_id = None
+            best_dist = 4.5
+            for tid, tr in self.tracks.items():
+                if tid in used_tracks:
+                    continue
+                d = math.hypot(det["x"] - tr["x"], det["y"] - tr["y"])
+                if d < best_dist:
+                    best_dist = d
+                    best_id = tid
+
+            if best_id is not None:
+                used_tracks.add(best_id)
+                tr = self.tracks[best_id]
+                alpha = 0.25  # smooth low-pass filter
+                updated[best_id] = {
+                    "x": (1.0 - alpha) * tr["x"] + alpha * det["x"],
+                    "y": (1.0 - alpha) * tr["y"] + alpha * det["y"],
+                    "length": (1.0 - alpha) * tr["length"] + alpha * det["length"],
+                    "width": (1.0 - alpha) * tr["width"] + alpha * det["width"],
+                    "height": (1.0 - alpha) * tr["height"] + alpha * det["height"],
+                    "misses": 0,
+                }
+            else:
+                tid = self.next_id
+                self.next_id += 1
+                updated[tid] = {
+                    "x": det["x"],
+                    "y": det["y"],
+                    "length": det["length"],
+                    "width": det["width"],
+                    "height": det["height"],
+                    "misses": 0,
+                }
+
+        # Hold unmatched tracks for up to 3 scans (~0.75s) to prevent flicker
+        for tid, tr in self.tracks.items():
+            if tid not in used_tracks and tr["misses"] < 3:
+                tr_copy = dict(tr)
+                tr_copy["misses"] += 1
+                updated[tid] = tr_copy
+
+        self.tracks = updated
+        return [
+            {
+                "id": tid,
+                "class": "building_live",
+                "x": round(tr["x"], 2),
+                "y": round(tr["y"], 2),
+                "yaw": 0.0,
+                "length": round(tr["length"], 2),
+                "width": round(tr["width"], 2),
+                "height": round(tr["height"], 2),
+            }
+            for tid, tr in self.tracks.items()
+        ]
+
+
+def map_to_ego_buildings(ego_x, ego_y, ego_yaw):
+    """Transform pre-mapped colored buildings from map frame into current ego frame."""
+    cos_y = math.cos(-ego_yaw)
+    sin_y = math.sin(-ego_yaw)
+    out = []
+    for b in PREMAPPED_BUILDINGS:
+        dx = b["x"] - ego_x
+        dy = b["y"] - ego_y
+        ex = cos_y * dx - sin_y * dy
+        ey = sin_y * dx + cos_y * dy
+        if ex * ex + ey * ey > 6400.0:
+            continue
+        out.append({
+            "id": b["id"],
+            "class": "building",
+            "x": round(ex, 2),
+            "y": round(ey, 2),
+            "yaw": round(b["yaw"] - ego_yaw, 4),
+            "length": b["length"],
+            "width": b["width"],
+            "height": b["height"],
+        })
+    return out
+
+
 def mcap_reader_worker():
-    """Runs in a background thread so heavy disk I/O never blocks WebSockets."""
     global latest_jpeg
-    topics = ["/tf", "/gps/fix", "/imu/data", "/usb_cam/image_raw/compressed"]
+    topics = ["/gps/fix", "/imu/data", "/usb_cam/image_raw/compressed", "/velodyne_points"]
 
     while True:
         print(f"[MCAP] Starting playback of {BAG_PATH} ...")
@@ -94,11 +273,16 @@ def mcap_reader_worker():
 
         pose_x, pose_y, pose_yaw = 0.0, 0.0, 0.0
         origin_gps = None
-        gps_window = []  # store (t_s, lat, lon) over last 1.0s
+        gps_window = []
         last_imu_t = None
+        last_lidar_t = -1.0
         speed_mps = 0.0
         accel_mps2 = 0.0
         steer_rad = 0.0
+        gyro_bias_samples = []
+        gyro_bias_z = 0.0
+        tracker = BuildingTracker()
+        live_buildings = []
 
         for msg in read_ros2_messages(BAG_PATH, topics=topics):
             if first_log_ns is None:
@@ -114,15 +298,31 @@ def mcap_reader_worker():
             if topic == "/usb_cam/image_raw/compressed":
                 latest_jpeg = bytes(msg.ros_msg.data)
 
+            elif topic == "/velodyne_points":
+                if bag_elapsed_s - last_lidar_t >= 0.25:
+                    raw_clusters = extract_raw_clusters(msg.ros_msg)
+                    live_buildings = tracker.update(raw_clusters)
+                    last_lidar_t = bag_elapsed_s
+
             elif topic == "/imu/data":
                 accel_mps2 = float(msg.ros_msg.linear_acceleration.x)
-                wz = float(msg.ros_msg.angular_velocity.z)
+                raw_wz = float(msg.ros_msg.angular_velocity.z)
+
+                # Calibrate stationary gyro bias over first 1.5s
+                if bag_elapsed_s < 1.5:
+                    gyro_bias_samples.append(raw_wz)
+                    gyro_bias_z = sum(gyro_bias_samples) / len(gyro_bias_samples)
+
+                wz = raw_wz - gyro_bias_z
+                # Deadband removes stationary drift so buildings never spin while parked
+                if abs(wz) < 0.035 or speed_mps < 0.25:
+                    wz = 0.0
+
                 if last_imu_t is not None:
                     dt_imu = bag_elapsed_s - last_imu_t
                     if 0.0 < dt_imu < 0.5:
                         pose_yaw += wz * dt_imu
-                        # Map yaw rate directly to steering visualization (-0.5 to +0.5 rad)
-                        steer_rad = max(-0.5, min(0.5, wz * 0.8))
+                        steer_rad = 0.7 * steer_rad + 0.3 * max(-0.5, min(0.5, wz * 0.8))
                 last_imu_t = bag_elapsed_s
 
             elif topic == "/gps/fix":
@@ -131,22 +331,29 @@ def mcap_reader_worker():
                 if not (math.isnan(lat) or math.isnan(lon)) and lat != 0.0 and lon != 0.0:
                     if origin_gps is None:
                         origin_gps = (lat, lon)
-                    pose_x = (lon - origin_gps[1]) * 111320.0 * math.cos(math.radians(origin_gps[0]))
-                    pose_y = (lat - origin_gps[0]) * 110540.0
 
                     gps_window.append((bag_elapsed_s, lat, lon))
-                    # Keep samples from the last ~1.0 second for clean low-speed calculation
-                    while len(gps_window) > 2 and (bag_elapsed_s - gps_window[0][0]) > 1.0:
+                    while len(gps_window) > 2 and (bag_elapsed_s - gps_window[0][0]) > 1.5:
                         gps_window.pop(0)
 
                     if len(gps_window) >= 2:
                         t0, lat0, lon0 = gps_window[0]
                         dt = bag_elapsed_s - t0
-                        if dt >= 0.4:
+                        if dt >= 0.5:
                             dist = gps_distance_m(lat0, lon0, lat, lon)
                             inst_speed = dist / dt
+                            # Suppress <0.35 m/s GPS drift jitter when stationary
+                            if inst_speed < 0.35:
+                                inst_speed = 0.0
                             if inst_speed < 25.0:
-                                speed_mps = 0.5 * speed_mps + 0.5 * inst_speed
+                                speed_mps = 0.6 * speed_mps + 0.4 * inst_speed
+
+                    # Only update map position when vehicle is actually moving (ZUPT)
+                    if speed_mps >= 0.35:
+                        raw_x = (lon - origin_gps[1]) * 111320.0 * math.cos(math.radians(origin_gps[0]))
+                        raw_y = (lat - origin_gps[0]) * 110540.0
+                        pose_x = 0.75 * pose_x + 0.25 * raw_x
+                        pose_y = 0.75 * pose_y + 0.25 * raw_y
 
             with state_lock:
                 latest_state["t_ms"] = round(bag_elapsed_s * 1000.0, 1)
@@ -156,8 +363,10 @@ def mcap_reader_worker():
                 latest_state["pose_x"] = round(pose_x, 3)
                 latest_state["pose_y"] = round(pose_y, 3)
                 latest_state["pose_yaw"] = round(pose_yaw, 4)
+                latest_state["live_buildings"] = live_buildings
 
         print("[MCAP] Reached end of bag, looping...")
+
 
 async def ws_handler(websocket):
     clients.add(websocket)
@@ -183,7 +392,6 @@ async def ws_handler(websocket):
 
 
 async def broadcast_loop():
-    """Always broadcasts at 10 Hz without waiting on disk I/O."""
     while True:
         await asyncio.sleep(0.1)
         if not clients:
@@ -220,12 +428,16 @@ async def broadcast_loop():
             ],
             "behavior": "keep_lane",
         }
+
+        premapped = map_to_ego_buildings(s["pose_x"], s["pose_y"], s["pose_yaw"])
+        combined_objects = premapped + s["live_buildings"]
+
         objects_msg = {
             "source": "mavero",
             "type": "objects",
             "t_ms": t_ms,
             "frame": "ego",
-            "objects": [],
+            "objects": combined_objects,
         }
 
         for payload in (ego_msg, traj_msg, objects_msg):

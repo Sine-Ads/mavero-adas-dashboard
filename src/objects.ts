@@ -190,7 +190,15 @@ export class ObjectManager {
 
   private buildEntry(obj: RawObject): Entry {
     const isLead = obj.lead ?? false;
-    const color = isLead ? palette.lead : palette.traffic;
+    const isPremappedBuilding = obj.class === "building";
+    const isLiveBuilding = obj.class === "building_live";
+    const color = isPremappedBuilding
+      ? 0x0ea5e9
+      : isLiveBuilding
+        ? 0xd4d4d8
+        : isLead
+          ? palette.lead
+          : palette.traffic;
     const mats: THREE.MeshStandardMaterial[] = [];
     const meshes: THREE.Mesh[] = [];
     const outer = new THREE.Group();
@@ -212,8 +220,28 @@ export class ObjectManager {
       });
     } else {
       const mat = this.makeMaterial(color);
+      if (isPremappedBuilding) {
+        mat.roughness = 0.75;
+        mat.metalness = 0.1;
+        mat.emissive.setHex(0x0369a1);
+        mat.emissiveIntensity = 0.45;
+      } else if (isLiveBuilding) {
+        mat.roughness = 0.9;
+        mat.metalness = 0.05;
+        mat.emissive.setHex(0x27272a);
+        mat.emissiveIntensity = 0.35;
+      }
       const mesh = new THREE.Mesh(BOX_GEOM, mat);
       mesh.castShadow = true;
+      if (isPremappedBuilding || isLiveBuilding) {
+        const edges = new THREE.EdgesGeometry(BOX_GEOM);
+        const lineMat = new THREE.LineBasicMaterial({
+          color: isPremappedBuilding ? 0x7dd3fc : 0xffffff,
+          transparent: true,
+          opacity: 0.75,
+        });
+        mesh.add(new THREE.LineSegments(edges, lineMat));
+      }
       inner = mesh;
       mats.push(mat);
       meshes.push(mesh);
